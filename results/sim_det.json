@@ -1,0 +1,61 @@
+{
+ "sizes": [
+  8,
+  10,
+  12,
+  16,
+  18,
+  20,
+  26,
+  30,
+  36,
+  48,
+  72,
+  100
+ ],
+ "n": 100,
+ "8": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.31
+ },
+ "10": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.66
+ },
+ "12": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.75
+ },
+ "16": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.87
+ },
+ "18": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.87
+ },
+ "20": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.9
+ },
+ "26": {
+  "whole_frame_640": 0.01,
+  "head_roi_upscaled": 0.92
+ },
+ "30": {
+  "whole_frame_640": 0.0,
+  "head_roi_upscaled": 0.95
+ },
+ "36": {
+  "whole_frame_640": 0.05,
+  "head_roi_upscaled": 0.93
+ },
+ "48": {
+  "whole_frame_640": 0.18,
+  "head_roi_upscaled": 0.93
+ },
+ "72": {
+  "whole_frame_640": 0.56,
+  "head_roi_upscaled": 0.94
+ }
+}

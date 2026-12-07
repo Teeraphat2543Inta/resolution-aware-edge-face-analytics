@@ -1,0 +1,442 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{graphicx,booktabs,amsmath,amssymb,array,multirow}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{enumitem}\usepackage{needspace}
+\emergencystretch=2em
+\setlist{nosep,leftmargin=1.3em}
+\setlength{\parskip}{3pt}
+\renewcommand{\arraystretch}{1.08}
+\newcommand{\px}{\,px}
+\title{\vspace{-1em}\textbf{Resolution-Aware Limits of Edge Face Analytics:\\ A Simulation Study of Face Detection, Gender and Age\\ Estimation up to 8 Metres}}
+\author{Teeraphat Inta\\ \small Engineering Management, Faculty of Engineering and Industrial Technology\\ \small Silpakorn University, Nakhon Pathom, Thailand\\ \small \texttt{teerapat2543jame@gmail.com}}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+\noindent Retail and signage analytics often require audience engagement and demographics (gender, age) at distances of 6--8\,m, where a face covers only 12--36 pixels on a 720p--4K sensor. We study how an edge pipeline built from off-the-shelf YOLOv8-class detectors and EfficientNet-B3 classifiers degrades with face size, and what inexpensive software changes recover. Because the target board (RDK X5) was not available for most of the study, we run a controlled \emph{float-model simulation}: real face images are rescaled to a target pixel width with camera-like noise and compression, and pasted into synthetic 1080p scenes for detection. Results: (i) detecting faces on the whole frame resized to 640\,px finds \textbf{0\%} of faces narrower than 30\,px, whereas cutting a head region from the full-resolution frame and enlarging it finds \textbf{86\% at 16\,px and 95\% at 26\,px}; tiling at native scale and a native-scale crop fail below 20\,px, so enlargement, not just resolution, is what the detector needs. (ii) On an independent set (UTKFace, $n{=}533$), gender accuracy falls from 93.2\% at full size to 84.3\% at 26\,px and 73.4\% at 12\,px, and the error is \emph{biased}: between 16 and 26\,px male recall stays at 90--93\% while female recall is 68--75\%. A size-conditioned decision threshold removes the imbalance (female recall 68\%$\to$80\% at 16\,px) at no retraining cost. (iii) Age regresses to the middle of the range: children are over-estimated by 12--16 years at 16\,px and below and people over 60 under-estimated by 24--43 years; children's MAE stays under 5 years only above about 35\,px. (iv) Image quality matters as much as size: at 12\,px, gender accuracy ranges from 84.8\% to 62.5\% across noise and compression levels. (v) Design choices matter: nearest-neighbour enlargement costs 22 points at 12\,px while bilinear, bicubic and Lanczos agree within noise, flip test-time augmentation gives no gain, and the score itself remains informative (AUC 0.90 at 16\,px, 0.95 at 26\,px) even where thresholded accuracy is 79--84\%. (vi) An INT8 post-training-quantisation \emph{proxy} costs about 1.5--3.6 points at 26\,px and above, is not demonstrably worse at smaller sizes, and calibrating on small faces shows no demonstrable benefit. (vii) A pooled logistic law of accuracy against face width, validated by leaving one size out (mean error 0.9 points), puts 80\%, 85\% and 90\% gender accuracy at about 18, 28 and 50\,px, and the score is over-confident on small faces (calibration error 4\%$\to$10\% from 26 to 8\,px). (viii) A certified abstention rule that conditions the confidence threshold on face size keeps the error among answered faces at 5--8\% (target 10\%) from 16\,px up, whereas one threshold calibrated at 72\,px gives 13--27\% at 8--26\,px; below 16\,px nothing can be certified at that target. The size curve replicates on a second held-out set, and a size-aware classifier head gives no gain over a shared head. (ix) What does help is \emph{scale-aware fine-tuning}: two epochs on FairFace with half of the images degraded to a random face width of 8--72\,px raise gender accuracy on the independent UTKFace set (6,000 images, paired comparison) by 10.5 points at 8\,px (95\% CI 9.3--11.5), 4.7 at 12\,px, 3.6 at 16\,px and 1.7 at 26\,px, with no loss at full size (94.4\% both), and they reduce the male--female recall gap at 12--26\,px by a factor of 2--4 on FairFace. We derive operating limits per camera and distance, and give deployment settings (size gates, face-selection rule, abstention) with an open, reproducible code base. Apart from the model-level board measurements of Section~\ref{sec:boardres}, all numbers are float-model or proxy simulation results; an end-to-end board study is specified but not yet reported.
+\end{abstract}
+
+\section{Introduction}
+Audience measurement on edge devices (digital signage, retail shelves, kiosks) typically needs three signals for every person in view: presence, engagement (is the person looking, and for how long) and coarse demographics. Demand has shifted from kiosk distance (1--2\,m) to room scale (up to 8\,m). At that range the pixel budget, not the model, becomes the limit: with a 1080p sensor and a $90^\circ$ horizontal field of view, a 15\,cm face is 18\,px wide at 8\,m.
+
+Practical systems built on low-power NPUs usually follow the recipe of the vendor demo: grab a small preview stream (here 640$\times$360), run a person detector, a face detector, and classifiers on crops. This discards most of the sensor's pixels before any model sees them. The question we address is \emph{how much range can be recovered with software changes only}, and where the physical limit lies, so that a deployment can state honestly what it will and will not report at each distance.
+
+\Needspace{8\baselineskip}\paragraph{Contributions.}
+\begin{enumerate}
+\item A geometry-based operating chart (Table~\ref{tab:geom}, Table~\ref{tab:ops}) linking camera, distance, face width and expected detection, gender and age quality.
+\item A two-stage \emph{head-ROI} pipeline that crops from the full-resolution frame and enlarges before face detection, with a face-selection rule that resists neighbouring people; ablations against whole-frame, tiled and native-scale variants (Section~\ref{sec:det}).
+\item A characterisation of gender and age behaviour at small sizes on an independent dataset with confidence intervals, sex-, age- and race-specific breakdowns, an image-quality ablation and a documented \emph{bias flip} (Section~\ref{sec:cls}).
+\item Two training-free mitigations, a size-conditioned decision threshold and confidence-based abstention, and an honest account of where a linear age correction helps and hurts (Section~\ref{sec:mit}).
+\item Paired design ablations (enlargement interpolation, flip test-time augmentation), a separability and calibration analysis, a sensitivity analysis to the assumed face width, and an INT8 quantisation proxy study including calibration on small faces (Sections~\ref{sec:abl}--\ref{sec:quant}).
+\item A scale-aware fine-tuning recipe (random face width of 8--72\,px, two epochs) that is evaluated against the unchanged baseline on an independent dataset with paired confidence intervals, and that recovers 1--10 points of gender accuracy at 8--48\,px without a full-size penalty (Section~\ref{sec:scale}).
+\item Deployment lessons from the target board, notably that the same compiled model gives 95.0\%, 87.5\% or 74.5\% depending on the runtime interface (Section~\ref{sec:board}).
+\end{enumerate}
+
+\section{Related work}
+\textbf{Tiny faces.} Hu and Ramanan show that small faces need scale-specific treatment and context, handled with image pyramids \cite{hu2017tiny}. WIDER FACE \cite{yang2016wider} provides the standard benchmark for faces of widely varying scale. Slicing-aided inference (SAHI) \cite{akyon2022sahi} tiles large images for small-object detection; we use tiling as a baseline. \textbf{Detectors and backbones.} We use YOLOv8-family detectors \cite{jocher2023yolo} and EfficientNet-B3 classifiers \cite{tan2019efficientnet}. \textbf{Attribute data.} FairFace \cite{karkkainen2021fairface}, UTKFace \cite{zhang2017utk} and IMDB-WIKI \cite{rothe2018dex} are common sources for gender and age. Audits of commercial gender classifiers report sizeable differences between demographic groups \cite{buolamwini2018gender}, which motivates our sex- and race-specific reporting. \textbf{Edge deployment.} Integer-only inference and post-training quantisation are standard \cite{jacob2018quant,nagel2021white}; their accuracy cost is model- and toolchain-specific, which is why we separate float simulation from board measurement. \textbf{Tracking.} Association-based trackers such as ByteTrack \cite{zhang2022bytetrack} motivate multi-frame voting; our tracker is deliberately minimal.
+
+\section{Problem and geometry}
+Let $W$ be the image width in pixels, $\theta$ the horizontal field of view, $d$ the distance and $w_f$ the physical face width. The pinhole model gives focal length $f=\tfrac{W/2}{\tan(\theta/2)}$ pixels and face width
+\begin{equation}
+p = \frac{f\,w_f}{d}\quad\text{(pixels)}.
+\end{equation}
+With $w_f=0.15$\,m, Table~\ref{tab:geom} lists $p$ for four representative cameras. At 8\,m the face is 12--36\,px, while a 1.7\,m person is 136--408\,px tall, so person detection and tracking remain easy while face-level inference does not.
+\begin{table}[h]\centering\small
+\caption{Face width $p$ (px) by camera and distance ($w_f=0.15$\,m).}\label{tab:geom}
+\begin{tabular}{lrrrr}\toprule
+Camera (HFOV) & 2\,m & 4\,m & 6\,m & 8\,m\\\midrule
+720p ($90^\circ$) & 48 & 24 & 16 & 12\\
+1080p ($90^\circ$) & 72 & 36 & 24 & 18\\
+1080p ($70^\circ$) & 103 & 51 & 34 & 26\\
+4K ($90^\circ$) & 144 & 72 & 48 & 36\\\bottomrule
+\end{tabular}\end{table}
+
+\section{Method}
+\begin{figure}[h]\centering\includegraphics[width=.98\linewidth]{figs/f1_pipeline.pdf}\caption{Proposed pipeline. The head crop is cut from the full-resolution frame and enlarged before face detection.}\label{fig:pipe}\end{figure}
+\paragraph{Stage 1: persons.} The frame is letterboxed (not stretched) to 640$\times$640 for a YOLOv8s person detector. Letterboxing keeps the aspect ratio the detector was trained on.
+\paragraph{Stage 2: head ROI.} For a person box of width $b_w$ and height $b_h$ we cut a square of side $s=1.35\max(b_w,\,0.38\,b_h)$ centred on the head region of the box from the \emph{full-resolution} frame and resize it to 640$\times$640 with bicubic interpolation before the face detector (YOLOv8n trained on WIDER FACE). Enlarging presents faces at a scale the detector was trained on.
+\paragraph{Stage 3: selecting the person's face.} If several faces fall in the ROI (a neighbour), we choose the face maximising $c\cdot\exp\!\big(-\tfrac12(\Delta x/1.2\,w)^2\big)$, with confidence $c$, face width $w$ and horizontal offset $\Delta x$ from the ROI centre. The simpler rule $c\cdot w$ preferred the neighbour's larger face (Section~\ref{sec:det}).
+\paragraph{Stage 4: size gates and classifiers.} The face is cropped from the full-resolution frame with 15\% margin. Gender (EfficientNet-B3, 224\,px) runs only if $p\ge 20$\,px; age (EfficientNet-B3 regression, 300\,px) only if $p\ge 32$\,px; otherwise the field is reported as \emph{Unknown}. The thresholds come from the results below.
+\paragraph{Stage 5: tracks and voting.} Person boxes are tracked by IoU and centre distance. For each track we keep the last 30 observations with weight $\omega=\min(1,p/40)^2\,c$. Gender is the weighted mean male probability, age the weighted median; a label is emitted after at least 3 observations and total weight 0.5. To bound compute, at most three face-level jobs run per frame, serving tracks with the least accumulated evidence first.
+\paragraph{Engagement proxy.} We define PASSING / NOTICING / ENGAGED from facing duration (nose between the eyes in the detector's landmarks), dwell and centroid speed (1\,s and 3\,s thresholds). This definition is a proposal, not validated, and is not evaluated here.
+
+\section{Experimental setup}\label{sec:setup}
+\paragraph{Models (float).} Gender v9: EfficientNet-B3 fine-tuned on FairFace plus IMDB-WIKI (270,631 images), 97.86\% float validation accuracy. Age v2: EfficientNet-B3 regression trained on IMDB-WIKI plus UTKFace. Face detector: YOLOv8n trained on WIDER FACE (P 0.829, R 0.582, mAP50 0.647 on its validation set). All simulations run the float exports on CPU.
+\paragraph{Data.} \emph{Classification:} UTKFace, $n{=}533$ ($267$ male, $266$ female; ages 1--116; White 303, Black 82, Asian 66, Indian 60, Other 22). Gender v9 was not trained on UTKFace (independent set); age v2 was (optimistic, Section~\ref{sec:limits}). Headline age numbers exclude 53 subjects over 90 (outside the training range). \emph{Ablation:} 200 FairFace validation images (100/100). \emph{Detection:} 100 synthetic 1920$\times$1080 scenes per size: a face image pasted with a feathered ellipse mask at known width on a smooth noisy background.
+\paragraph{Distance simulation.} For target face width $p$ the crop (width $n=\lceil 1.3p\rceil$) is generated from the original image $x$ by
+\begin{equation}
+\tilde x = \mathrm{JPEG}_q\!\Big(\mathrm{clip}\big(\mathrm{Area}_{n}(\mathrm{Warp}_{\phi}(x)) + \epsilon\big)\Big),
+\end{equation}
+where $\mathrm{Warp}_\phi$ applies rotation ($\pm5^\circ$), scale ($\pm8\%$) and translation ($\pm6\%$) to imitate detector jitter, $\mathrm{Area}$ is area-interpolated downscaling, $\epsilon\sim\mathcal N(0,\sigma^2)$ with $\sigma{=}3$ and $q{=}85$ (default). The pipeline then enlarges the crop bicubically to the classifier input. Three variants are generated per image; ``vote'' averages them. Image-quality ablation levels: clean ($\sigma{=}0$, no JPEG), default, and harsh ($\sigma{=}8$, Gaussian blur $\sigma_b{=}0.8$, $q{=}60$).
+\paragraph{Metrics and statistics.} Detection hit: a detection with IoU$\ge0.3$ against the true face at confidence $\ge0.3$; $n{=}100$ scenes per setting (about $\pm5$--10 points). Gender: accuracy, per-sex recall and balanced accuracy; 95\% bootstrap confidence intervals (1000 resamples over images). Age: MAE and signed error per age group. Mitigations are evaluated with 2-fold cross-validation repeated 20 times (stratified by sex or age group), always fitting on one half and testing on the other.
+
+\section{Results: face detection}\label{sec:det}
+\begin{table}[h]\centering\small
+\caption{Face found (\%) by detection-stage variant, plain scenes, head-box error $\pm0.3$ face widths. A: whole frame resized to 640. B: tiling at native scale (8 tiles of 640, 25\% overlap). C: head ROI at native scale. D: head ROI enlarged to 640 (proposed).}\label{tab:det}
+\begin{tabular}{lrrrrrrr}\toprule
+Face width (px) & 8 & 12 & 16 & 20 & 26 & 36 & 48\\\midrule
+A whole frame & 0 & 0 & 0 & 0 & 1 & 4 & 26\\
+B tiling, native & 0 & 0 & 1 & 19 & 64 & 86 & 92\\
+C ROI, native & 0 & 0 & 0 & 22 & 62 & 93 & 93\\
+D ROI, enlarged & \textbf{29} & \textbf{81} & \textbf{86} & \textbf{93} & \textbf{95} & \textbf{94} & \textbf{95}\\\bottomrule
+\end{tabular}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=.98\linewidth]{figs/f2_detection.pdf}\caption{(a) Detection-stage variants. (b) Recall of the proposed ROI approach for head-box errors up to one face width.}\label{fig:det}\end{figure}
+Table~\ref{tab:det} shows that whole-frame detection fails below 30\,px, as expected from the resize (a 26\,px face becomes 9\,px wide and 15\,px tall after stretching). Native-scale tiling and native-scale crops fail below 20\,px as well: the detector, trained on faces of tens of pixels in a 640\,px input, does not respond to faces that small even at full sensor resolution. Enlarging the head crop restores the scale prior and finds 81\% at 12\,px and 86\% at 16\,px. The enlargement route also costs less: one detector call per tracked person against eight for tiling (cost grows with the number of people $N_p$, bounded here by three jobs per frame). Recall is stable when the head box is displaced by up to one face width (Fig.~\ref{fig:det}b; 89--95\% from 16\,px).
+
+\paragraph{Neighbouring people.} With a second person 2.5--4 face widths to the side and three more faces in the frame, ranking faces by confidence$\times$width chose the wrong person in about 3--5\% of scenes (1--12\% depending on size); ranking by confidence alone was worse (76--84\%\ correct at 36--48\,px versus 91--95\%). The centre-penalised rule matched the oracle choice at every size tested (12--48\,px; Table~\ref{tab:sel}).
+\begin{table}[h]\centering\small
+\caption{Correct face chosen (\%) with a neighbour present; ``found'' is the oracle upper bound. Independent seed, $n{=}100$.}\label{tab:sel}
+\begin{tabular}{lrrrrrr}\toprule
+Face width (px) & 12 & 16 & 20 & 26 & 36 & 48\\\midrule
+Oracle (found) & 82 & 89 & 92 & 94 & 91 & 95\\
+Confidence only & 77 & 79 & 82 & 80 & 76 & 84\\
+Confidence $\times$ width & 80 & 85 & 89 & 90 & 90 & 92\\
+Centre-penalised (proposed) & 82 & 89 & 92 & 94 & 91 & 95\\\bottomrule
+\end{tabular}\end{table}
+\paragraph{Threshold and false positives.} Raising the confidence threshold from 0.2 to 0.5 lowers recall at 16\,px from 90\% to 84\% and at 10\,px from 73\% to 49\%; we use 0.3. Face-free synthetic scenes produced no detections at any threshold from 0.2 to 0.5 (100 scenes per size and pipeline), but the background is smooth and this says little about cluttered rooms.
+
+\section{Results: gender and age at small sizes}\label{sec:cls}
+\subsection{Gender}
+\begin{table}[h]\centering\small
+\caption{Gender v9 on UTKFace ($n{=}533$), float. CI: 95\% bootstrap. Vote: mean over three simulated frames.}\label{tab:gender}
+\begin{tabular}{rcccc}\toprule
+Face (px) & Overall single [CI] & Vote & Male recall & Female recall\\\midrule
+full size & 93.2 [91.2, 95.1] & 93.2 & 94.8 & 91.7\\
+72 & 90.8 [88.7, 92.9] & 91.4 & 94.3 & 87.3\\
+48 & 90.2 [88.0, 92.2] & 91.4 & 93.6 & 86.8\\
+36 & 89.1 [86.7, 91.2] & 91.0 & 94.4 & 83.8\\
+26 & 84.3 [81.6, 86.9] & 86.1 & 93.3 & 75.3\\
+20 & 81.9 [79.0, 84.5] & 82.9 & 93.0 & 70.7\\
+16 & 78.9 [75.9, 81.9] & 79.9 & 89.9 & 67.9\\
+12 & 73.4 [70.4, 76.5] & 75.2 & 77.9 & 68.9\\
+10 & 71.7 [69.0, 74.7] & 74.5 & 66.5 & 76.9\\
+8 & 69.4 [66.4, 72.3] & 71.7 & 63.7 & 75.2\\\bottomrule
+\end{tabular}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=.98\linewidth]{figs/f3_gender.pdf}\caption{Gender accuracy versus face width on UTKFace. (a) Overall, with 95\% CI band. (b) Per-sex recall; the preferred class flips between 12 and 10\,px.}\label{fig:gender}\end{figure}
+Accuracy is within about 2.5 points of the full-size value down to 72\,px, then degrades smoothly to 84\% at 26\,px and 73\% at 12\,px (Table~\ref{tab:gender}). The overall number hides a systematic asymmetry: from 16 to 36\,px male recall is 90--94\% while female recall is 68--84\% (at 16\,px: 89.9\% [86.8, 92.8] versus 67.9\% [63.0, 72.7]; the intervals do not overlap). Below 12\,px the preference reverses toward female. A plausible reading is that blurred faces lose cues the network associates with female faces (fine texture, skin smoothness) and fall back to the majority male class, but we did not test this explanation. At full size, children under 15 are only 81.6\% correct, adults 30--59 about 99\% and 60--90 about 93\%. Among races, Asian faces are weakest at most sizes (full size 90.9\%; 26\,px 75.3\% versus 83.7--92.2\% for the others); the ``Other'' group ($n{=}22$) is too small to interpret.
+
+\paragraph{Voting.} Averaging three simulated frames adds 0.6--2.8 points (paired bootstrap, vote minus single): $+2.3$ [0.1, 4.4] at 8\,px, $+1.8$ [0.6, 3.0] at 26\,px, $+1.9$ [0.8, 2.9] at 36\,px, with several intervals including zero (12, 16, 20, 72\,px). The variants are views of one image, so errors are correlated and real gains may differ.
+
+\subsection{Age}
+\begin{table}[h]\centering\small
+\caption{Age v2 on UTKFace (ages $\le90$), float, 3-frame mean. MAE and signed error (predicted $-$ true) in years.}\label{tab:age}
+\begin{tabular}{rrrrrrrr}\toprule
+Face (px) & MAE all & $<15$ & 15--29 & 30--59 & 60--90 & bias $<15$ & bias 60--90\\\midrule
+full & 6.4 & 2.9 & 3.4 & 7.7 & 8.7 & +0.7 & $-6.4$\\
+72 & 7.2 & 2.9 & 3.4 & 8.8 & 10.2 & +0.5 & $-9.2$\\
+48 & 8.3 & 3.5 & 3.8 & 8.9 & 13.1 & +1.3 & $-12.7$\\
+36 & 10.0 & 4.6 & 4.0 & 9.9 & 16.5 & +2.6 & $-16.2$\\
+26 & 12.0 & 7.1 & 5.3 & 9.8 & 20.5 & +5.6 & $-20.4$\\
+20 & 13.3 & 8.8 & 6.6 & 10.1 & 22.6 & +7.9 & $-22.4$\\
+16 & 14.7 & 13.0 & 8.5 & 9.6 & 23.9 & +12.0 & $-23.7$\\
+12 & 16.4 & 16.3 & 11.6 & 9.1 & 26.0 & +15.5 & $-25.9$\\
+10 & 19.0 & 16.0 & 11.4 & 10.5 & 32.8 & +15.3 & $-32.8$\\
+8 & 22.6 & 14.4 & 8.1 & 14.7 & 42.6 & +14.0 & $-42.6$\\\bottomrule
+\end{tabular}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=.98\linewidth]{figs/f5_age.pdf}\caption{Age error versus face width by true-age group.}\label{fig:age}\end{figure}
+Age behaves as regression to the mean (Fig.~\ref{fig:age}): as detail disappears every group is pulled toward a middle age, so children are over-estimated by 12--16 years at 8--16\,px and people over 60 under-estimated by 24--43 years. Children's MAE stays below 5 years only from about 32--36\,px. Age brackets (child/adult/senior) are therefore not meaningful for faces under about 25\,px. The model also under-estimates older people at full size ($-6.4$ years), a limitation of the model itself.
+
+\subsection{Image quality}
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) on FairFace ($n{=}200\times3$) by degradation level.}\label{tab:abl}
+\begin{tabular}{rccc}\toprule
+Face (px) & Clean & Noise $\sigma{=}3$ + JPEG 85 & Noise $\sigma{=}8$ + blur + JPEG 60\\\midrule
+12 & 84.8 & 73.7 & 62.5\\
+18 & 90.2 & 83.0 & 69.3\\
+26 & 91.5 & 87.7 & 79.8\\\bottomrule
+\end{tabular}\end{table}
+Noise and compression cost up to 22 points at 12\,px and 12 points at 26\,px (Table~\ref{tab:abl}); at a given size the quality of the stream can outweigh a resolution step. Exposure control, low-light gain and stream bit rate belong in the deployment checklist.
+
+\section{Training-free mitigations}\label{sec:mit}
+\paragraph{Size-conditioned threshold.} For each size we choose the logit threshold that maximises balanced accuracy on one half of UTKFace and evaluate on the other (Table~\ref{tab:thr}, Fig.~\ref{fig:cal}a). From 16\,px up, a positive logit threshold of about $+1$ (male probability $>0.73$) equalises recall: at 16\,px male/female recall changes from 90/68\% to 81/80\%, at 26\,px from 93/75\% to 87/85\%, with overall accuracy $+1.0$ to $+1.7$ points at 16--26\,px. Below 12\,px the optimal threshold is near zero and the gain disappears. Selected thresholds vary between folds ($\pm0.3$--0.7 logit), and they were fitted on a dataset with a roughly balanced sex ratio; a deployment must recalibrate on its own data and sex mix.
+\begin{table}[h]\centering\small
+\caption{Size-conditioned threshold (2-fold CV $\times$20). Recall male/female in \%, mean selected logit threshold $\pm$ s.d.}\label{tab:thr}
+\begin{tabular}{rcccc}\toprule
+Face (px) & Acc.\ thr 0.5 & Acc.\ tuned & M/F thr 0.5 & M/F tuned [logit thr]\\\midrule
+8 & 69.4 & 69.8 & 64/75 & 69/70 [$-0.34\pm0.21$]\\
+10 & 71.7 & 71.2 & 67/77 & 71/72 [$-0.27\pm0.58$]\\
+12 & 73.4 & 73.0 & 78/69 & 76/70 [$+0.04\pm0.50$]\\
+16 & 78.9 & 80.2 & 90/68 & 81/80 [$+1.16\pm0.26$]\\
+20 & 81.9 & 82.9 & 93/71 & 86/80 [$+1.01\pm0.46$]\\
+26 & 84.3 & 86.0 & 93/75 & 87/85 [$+1.34\pm0.45$]\\
+36 & 89.1 & 88.7 & 94/84 & 89/89 [$+0.99\pm0.67$]\\
+48 & 90.2 & 90.8 & 94/87 & 90/92 [$+0.90\pm0.39$]\\
+72 & 90.8 & 91.7 & 94/87 & 90/94 [$+1.44\pm0.25$]\\\bottomrule
+\end{tabular}\end{table}
+\paragraph{Abstention.} Answering only when $|p-0.5|$ is large trades coverage for accuracy (Table~\ref{tab:sel2}, Fig.~\ref{fig:cal}b). At 16\,px, answering 60\% of faces gives 90.6\% accuracy instead of 79.9\%; at 26\,px, 97.2\% instead of 86.1\%. For audience statistics, where each person is seen many times, abstaining per frame while voting over a track is attractive.
+\begin{table}[h]\centering\small
+\caption{Accuracy (\%) on the answered faces versus coverage (3-frame mean probability).}\label{tab:sel2}
+\begin{tabular}{rcccccc}\toprule
+Face (px) $\backslash$ coverage & 100\% & 90\% & 80\% & 70\% & 60\% & 50\%\\\midrule
+12 & 75.2 & 77.7 & 82.2 & 83.4 & 89.1 & 90.6\\
+16 & 79.9 & 83.1 & 87.1 & 89.0 & 90.6 & 94.0\\
+20 & 82.9 & 86.5 & 88.5 & 92.5 & 94.4 & 95.9\\
+26 & 86.1 & 88.7 & 91.3 & 94.4 & 97.2 & 98.1\\
+36 & 91.0 & 92.7 & 95.5 & 98.4 & 99.4 & 99.6\\\bottomrule
+\end{tabular}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=.98\linewidth]{figs/f4_calibration.pdf}\caption{(a) Per-sex recall with the default and the size-conditioned threshold (hatched). (b) Accuracy versus coverage when abstaining on low-confidence faces.}\label{fig:cal}\end{figure}
+\paragraph{Age recalibration: a trade-off, not a fix.} A per-size linear map from predicted to true age (2-fold CV) lowers overall MAE by 1.5--2.2 years from 16 to 48\,px (e.g.\ 10.0$\to$8.0 at 36\,px) but moves error between groups: at 36\,px, MAE for people over 60 falls from 16.5 to 9.9 while for children it \emph{rises} from 4.6 to 6.1. The gain follows from the test set's roughly uniform age prior, which a real audience will not share. We therefore do not recommend it without a deployment-specific age prior, and instead recommend a size gate (32\,px) for age.
+
+
+\section{Design-space ablations}\label{sec:abl}
+\paragraph{Enlargement interpolation and flip TTA.} The enlargement step is part of the pipeline, so we test it with paired comparisons: the same degraded face is passed through every variant (two independent degradations per image, UTKFace, $2\times533$ samples; Table~\ref{tab:interp}). Nearest-neighbour enlargement is harmful (22.4 points worse at 12\,px, 18.0 at 16\,px, 4.7 at 26\,px), presumably because blocky edges are far from the training distribution. Bilinear, bicubic and Lanczos agree within noise at 12 and 26\,px; at 16\,px bicubic is slightly better than bilinear and Lanczos (1.5--1.8 points, intervals just below zero). Averaging the prediction with that of the horizontally flipped crop does not help (+0.1 to +0.2 points, intervals include zero) and doubles the cost. We keep bicubic and no TTA.
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) by enlargement method and difference to bicubic with 95\% paired-bootstrap CI.}\label{tab:interp}
+\begin{tabular}{lccc}\toprule
+Method & 12\,px & 16\,px & 26\,px\\\midrule
+Nearest & 53.5 ($-22.4$ [$-26.9$, $-18.0$]) & 62.5 ($-18.0$ [$-21.6$, $-14.4$]) & 79.0 ($-4.7$ [$-7.3$, $-2.0$])\\
+Bilinear & 75.8 ($-0.1$ [$-2.2$, $+1.8$]) & 78.7 ($-1.8$ [$-3.5$, $-0.2$]) & 84.1 ($+0.5$ [$-0.7$, $+1.7$])\\
+Bicubic (used) & 75.9 & 80.5 & 83.7\\
+Lanczos & 75.1 ($-0.8$ [$-2.3$, $+0.7$]) & 79.0 ($-1.5$ [$-2.7$, $-0.3$]) & 83.8 ($+0.1$ [$-0.8$, $+1.0$])\\
+Bicubic + flip TTA & 76.1 ($+0.2$ [$-1.0$, $+1.5$]) & 80.6 ($+0.1$ [$-1.2$, $+1.4$]) & 83.8 ($+0.1$ [$-0.9$, $+1.1$])\\\bottomrule
+\end{tabular}\end{table}
+
+\section{Separability and calibration of the gender score}\label{sec:auc}
+Accuracy at a fixed threshold understates how much information survives. The threshold-free AUC stays high while thresholded accuracy falls (Table~\ref{tab:auc}): at 16\,px AUC is 0.904 (95\% CI [0.878, 0.927]) against 78.9\% accuracy, at 26\,px 0.952 against 84.3\%. The mean predicted male probability exceeds the true male rate (50.1\%) by 8.7 points at 16--20\,px and 7.6 at 26\,px, whereas it is within 4 points at full size and below 12\,px: the score is shifted toward ``male'' in the range where the sex-specific recall diverges. This is consistent with the effect of a size-conditioned threshold (Section~\ref{sec:mit}) and shows that the mitigation recovers a bias in the score rather than adding information. Calibration is imperfect at every size (ECE 0.05--0.12), so the confidence used for abstention ranks faces usefully (Table~\ref{tab:sel2}) but should not be read as a probability.
+\begin{table}[h]\centering\small
+\caption{Gender score quality on UTKFace (single-frame samples). Bias = mean predicted male probability $-$ true male rate (percentage points); ECE with 10 bins.}\label{tab:auc}
+\begin{tabular}{rccccc}\toprule
+Face (px) & Accuracy (\%) & AUC [95\% CI] & Brier & ECE & Bias\\\midrule
+full & 93.2 & 0.979 [0.967, 0.988] & 0.055 & 0.047 & $+1.6$\\
+72 & 90.8 & 0.977 & 0.068 & 0.053 & $+3.2$\\
+48 & 90.2 & 0.976 & 0.072 & 0.054 & $+3.4$\\
+36 & 89.1 & 0.972 & 0.082 & 0.060 & $+4.7$\\
+26 & 84.3 & 0.952 [0.937, 0.966] & 0.113 & 0.077 & $+7.6$\\
+20 & 81.9 & 0.928 [0.908, 0.948] & 0.132 & 0.088 & $+8.7$\\
+16 & 78.9 & 0.904 [0.878, 0.927] & 0.150 & 0.091 & $+8.7$\\
+12 & 73.4 & 0.852 [0.821, 0.880] & 0.177 & 0.080 & $+2.8$\\
+10 & 71.7 & 0.828 [0.792, 0.862] & 0.191 & 0.088 & $-3.1$\\
+8 & 69.4 & 0.796 [0.758, 0.834] & 0.215 & 0.118 & $-4.0$\\\bottomrule
+\end{tabular}\end{table}
+
+\section{Operating limits per camera and distance}
+Interpolating the curves of Sections~\ref{sec:det}--\ref{sec:cls} at the face widths of Table~\ref{tab:geom} gives Table~\ref{tab:ops} (interpolation is log-linear in face width; values above 72\,px use the 72\,px results).
+\begin{table}[h]\centering\small
+\caption{Expected quality by camera and distance (float simulation; head-ROI pipeline). Gender: single-frame accuracy (3-frame vote), male/female recall. Age: MAE in years.}\label{tab:ops}
+\begin{tabular}{llrrccrr}\toprule
+Camera & Dist. & Face px & Found & Gender acc. (vote) & M/F recall & Age $<15$ & Age all\\\midrule
+\multirow{4}{*}{720p, $90^\circ$} & 2 m & 48 & 93\% & 90.2 (91.4) & 94/87 & 3.5 & 8.3\\
+ & 4 m & 24 & 93\% & 83.6 (85.1) & 93/74 & 7.6 & 12.4\\
+ & 6 m & 16 & 89\% & 78.9 (79.9) & 90/68 & 13.0 & 14.7\\
+ & 8 m & 12 & 80\% & 73.4 (75.2) & 78/69 & 16.3 & 16.4\\\midrule
+\multirow{4}{*}{1080p, $90^\circ$} & 2 m & 72 & 94\% & 90.8 (91.4) & 94/87 & 2.9 & 7.2\\
+ & 4 m & 36 & 94\% & 89.1 (91.0) & 94/84 & 4.6 & 10.0\\
+ & 6 m & 24 & 93\% & 83.6 (85.1) & 93/74 & 7.6 & 12.4\\
+ & 8 m & 18 & 91\% & 80.5 (81.5) & 92/69 & 10.8 & 14.0\\\midrule
+\multirow{4}{*}{1080p, $70^\circ$} & 2 m & 103 & 94\% & 90.8 (91.4) & 94/87 & 2.9 & 7.2\\
+ & 4 m & 51 & 93\% & 90.3 (91.4) & 94/87 & 3.4 & 8.1\\
+ & 6 m & 34 & 94\% & 88.4 (90.3) & 94/83 & 5.0 & 10.3\\
+ & 8 m & 26 & 93\% & 84.2 (86.0) & 93/75 & 7.1 & 12.1\\\midrule
+\multirow{4}{*}{4K, $90^\circ$} & 2 m & 144 & 94\% & 90.8 (91.4) & 94/87 & 2.9 & 7.2\\
+ & 4 m & 72 & 94\% & 90.8 (91.4) & 94/87 & 2.9 & 7.2\\
+ & 6 m & 48 & 93\% & 90.2 (91.4) & 94/87 & 3.5 & 8.3\\
+ & 8 m & 36 & 94\% & 89.1 (91.0) & 94/84 & 4.6 & 10.0\\\bottomrule
+\end{tabular}\end{table}
+Reading the table: at 8\,m, a 4K sensor sustains gender near 89\% and age within 5 years for children; 1080p with a $70^\circ$ lens gives gender near 84\% and age that is usable only for coarse groups; 720p or 1080p at $90^\circ$ should show \emph{Unknown} for age and treat gender as indicative at 6\,m and as unreliable at 8\,m.
+
+\paragraph{Sensitivity to the assumed face width.} Faces are not all 15\,cm wide; children and small adults are narrower. Because $p\propto w_f$, a different width is equivalent to a different distance. At 8\,m (Table~\ref{tab:sens}) a 12\,cm face on a 720p camera is only 9.6\,px (face found 59\%, gender 71\%), and an 18\,cm face on 1080p/$90^\circ$ reaches 21.6\,px (gender 83\%). The ranking of cameras does not change, but the gaps between them are as large as the gap between the nominal and the extreme face widths, so a deployment should be specified for the smallest faces it must serve (children) rather than for the average.
+\begin{table}[h]\centering\small
+\caption{Expected quality at 8\,m for three physical face widths (float simulation, head-ROI pipeline). Gender: single-frame accuracy; age: MAE for ages $<15$.}\label{tab:sens}
+\begin{tabular}{lccccccccc}\toprule
+ & \multicolumn{3}{c}{12\,cm} & \multicolumn{3}{c}{15\,cm} & \multicolumn{3}{c}{18\,cm}\\
+Camera & px & found/gender & child & px & found/gender & child & px & found/gender & child\\\midrule
+720p, $90^\circ$ & 9.6 & 59/71.3 & 15.7 & 12.0 & 80/73.4 & 16.3 & 14.4 & 86/76.9 & 14.2\\
+1080p, $90^\circ$ & 14.4 & 86/76.9 & 14.2 & 18.0 & 91/80.5 & 10.8 & 21.6 & 92/82.6 & 8.3\\
+1080p, $70^\circ$ & 20.6 & 92/82.1 & 8.7 & 25.7 & 93/84.2 & 7.1 & 30.8 & 94/86.8 & 5.8\\
+4K, $90^\circ$ & 28.8 & 93/85.8 & 6.3 & 36.0 & 94/89.1 & 4.6 & 43.2 & 93/89.8 & 4.0\\\bottomrule
+\end{tabular}\end{table}
+
+\section{An INT8 quantisation proxy}\label{sec:quant}
+The target hardware runs INT8 models compiled by a vendor toolchain that we could not run on test data here. As a proxy we quantised the gender model with ONNX Runtime static post-training quantisation (QDQ format, per-channel INT8 weights, INT8 activations, min--max calibration on 100 images) and evaluated it on the same degraded UTKFace images as the float model (paired, one degradation per image). We compare two calibration sets: 100 full-size FairFace crops, and the same 100 crops degraded to random face widths of 12--72\,px. This is a \emph{proxy}: a different quantiser, calibration algorithm and operator set from the vendor's, so absolute numbers do not transfer.
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) of the float model and the INT8 proxy on UTKFace, with paired difference to float [95\% CI]; AUC in parentheses.}\label{tab:quant}
+\begin{tabular}{rccc}\toprule
+Face (px) & Float (AUC) & INT8, full-size calibration & INT8, low-res calibration\\\midrule
+full & 93.2 (0.979) & 90.1 ($-3.2$ [$-5.1$, $-1.3$]) (0.968) & 90.4 ($-2.8$ [$-4.9$, $-0.9$]) (0.966)\\
+36 & 90.2 (0.962) & 86.7 ($-3.6$ [$-5.8$, $-1.3$]) (0.948) & 88.0 ($-2.3$ [$-4.7$, 0.0]) (0.942)\\
+26 & 84.4 (0.940) & 81.8 ($-2.6$ [$-5.3$, 0.0]) (0.932) & 82.9 ($-1.5$ [$-3.9$, $+0.9$]) (0.927)\\
+16 & 79.2 (0.890) & 79.4 ($+0.2$ [$-2.4$, $+2.6$]) (0.871) & 79.0 ($-0.2$ [$-3.2$, $+2.8$]) (0.876)\\
+12 & 73.5 (0.831) & 71.3 ($-2.3$ [$-5.6$, $+1.3$]) (0.791) & 70.9 ($-2.6$ [$-6.4$, $+1.1$]) (0.794)\\\bottomrule
+\end{tabular}\end{table}
+The proxy loses about 1.5--3.6 points at 26\,px and above (AUC about $-0.01$), and 2--3 points at 12\,px with intervals that include zero; the loss does not grow as faces shrink, since the float model is already uncertain there. Calibrating on small faces changes accuracy by $+0.4$, $-0.4$, $-0.4$, $+1.1$ and $+1.3$ points at full size, 12, 16, 26 and 36\,px relative to full-size calibration, every interval including zero ($n{=}533$; $\pm$2--3 points), so we find no demonstrable benefit. One observation worth testing further: at 16\,px the two calibrations give similar accuracy but different recall balance (male/female 0.87/0.72 versus 0.79/0.79), so the calibration data may shift the decision bias; with one degradation per image we cannot separate this from noise. For comparison, the vendor toolchain with the recipe of Appendix~B lost 1.5 points on the same model (96.5\%$\to$95.0\% on FairFace, Section~\ref{sec:board}), so the proxy is the harsher of the two.
+
+\section{Further analyses: head adaptation, voting, age buckets, clutter}\label{sec:more}
+All numbers in this section are float-model simulations on the same degraded UTKFace/FairFace images (not board measurements).
+
+\paragraph{Head-only adaptation.} We tested whether the weak small-face accuracy can be improved without retraining the backbone, by refitting only the final linear layer on the frozen 1536-d pooled features, trained on degraded crops of 8--36\,px plus full-size crops. Evaluation is a random 2-fold split by image repeated 5--10 times (UTKFace half only; training also uses FairFace), so the result is optimistic because train and test come from the same dataset family. Table~\ref{tab:head} gives accuracy and male/female recall. A balanced size-conditioned threshold equalises recall but does not raise accuracy; a strongly regularised logistic head ($C{=}10^{-3}$) adds about 1.7--2.2 points at 16--36\,px and balances recall, while weaker regularisation loses the gain. The gain is modest, and a head fitted on one dataset family needs validation on the deployment population before use.
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) with male/female recall, UTKFace halves, 2-fold CV by image.}\label{tab:head}
+\begin{tabular}{rccc}\toprule
+Face (px) & Original head & Balanced threshold & Logistic head ($C{=}10^{-3}$)\\\midrule
+8  & 69.3 (66/73) & 69.7 (73/66) & 70.1 (71/69)\\
+12 & 73.9 (78/70) & 74.0 (80/68) & 75.8 (75/77)\\
+16 & 80.0 (91/69) & 79.8 (85/75) & 82.2 (86/79)\\
+26 & 84.1 (93/75) & 85.5 (87/84) & 86.7 (89/84)\\
+36 & 87.8 (93/83) & 88.5 (90/87) & 89.7 (91/88)\\\bottomrule
+\end{tabular}\end{table}
+
+\paragraph{How much can temporal voting help?} With ten independently degraded copies of each face (independent warp, noise and JPEG, but the same underlying photograph), majority-mean voting raises accuracy from 79.3 to 81.6\% at 16\,px and from 84.4 to 86.1\% at 26\,px; most of the gain is reached by five observations. Errors are persistent: the within-face spread of the logit (0.67 at 16\,px, 0.48 at 26\,px) is much smaller than the spread between faces (2.02, 2.31), and 6.4\% (16\,px) and 5.4\% (26\,px) of faces are wrong in all ten copies. Real video frames also vary in pose and expression, which may help more, but the sensor-noise component is the part that averages out, so tracking cannot be expected to repair a systematic range problem.
+
+\paragraph{Age as coarse buckets.} Using buckets 0--12, 13--17, 18--34, 35--54 and 55+, exact-bucket accuracy on UTKFace (age model trained on it, so optimistic) falls from 78.4\% at full size to 62.2, 56.2, 43.9 and 39.2\% at 36, 26, 16 and 12\,px, while within-one-bucket accuracy stays at 95.1, 90.9, 85.1 and 80.7\%. The practically important error is children: the share of 0--12-year-olds assigned to an adult bucket (18+) rises from 6\% at full size to 21, 35, 53 and 62\% at 36, 26, 16 and 12\,px, while adults assigned to a child bucket stay below 1\% down to 16\,px (2.6--8\% at 10 and 8\,px). Any rule that depends on identifying minors from a distance is therefore unsupported by these models.
+
+\paragraph{Clutter and false positives.} We cut random 30--400\,px square crops from 14 face-free natural images of scikit-image (excluding the astronaut and cameraman), enlarged them to 640\,px as the head-ROI stage does, and ran the face detector (560 crops). At confidence 0.3, 13.9\% of crops produced a detection, almost all from animal faces and printed text (56\% of cat/text crops versus 2.5\% of the others). Raising the threshold to 0.5 lowers this to 2.9\% (10.8\% cat/text) and 0.6 to 0.4\%, but recall on pasted faces falls, in this test (maximum score over the ROI, one background) from 57/75/82\% at 0.3 to 40/62/73\% at 0.5 for 12/16/26\,px. Recall with an IoU match on varied backgrounds at 0.3 was 78/87/88\% (60 faces per size). These crops are not conditioned on a person box, so in the full pipeline the person detector removes most of this risk, but patterned clothing, posters and pets remain plausible false-positive sources; we suggest requiring the face to persist over several frames of a track and choosing the face threshold from site footage.
+
+\paragraph{Age head refit and choosing the gate.} The same frozen-feature idea applied to age (ridge regression on the 1536-d features, trained on degraded 12--26\,px and full-size crops; 2-fold CV by image, 8 repeats, optimistic as the backbone saw UTKFace) lowers the mean absolute error from 16.6, 14.8 and 12.1 years to 15.1, 12.2 and 9.5 years at 12, 16 and 26\,px ($\alpha{=}10^3$) and raises exact-bucket accuracy from 41, 45 and 54\% to 46, 55 and 63\%. Errors on over-60s fall most (26.2 to 18.8 years at 12\,px), but children do not improve (0--12-year-old MAE 15.8$\to$16.0 at 12\,px, 12.7$\to$13.2 at 16\,px) and the share labelled adult stays at 47--57\%. Stronger regularisation gives smaller gains. Reading the gender results as a gate: with the refitted head a minimum face width of 12, 16 and 26\,px gives about 76, 82 and 87\% accuracy, so targets of 75, 80 and 85\% correspond to gates of about 12, 16 and 26\,px, and 90\% is not reached below about 40\,px. With the original head the 85\% gate is nearer 30\,px. For a 1080p, $90^\circ$ camera (18\,px at 8\,m) the 80\% gate is therefore the practical choice at 8\,m, and for a 1080p, $70^\circ$ camera (26\,px) the 85\% gate.
+
+\paragraph{Sample sizes for a board test.} Estimating accuracy near 0.85--0.90 to within $\pm$5 points needs about 140--200 independent people per distance bin; $\pm$3 points needs about 390--550. Detecting a 10-point difference between two settings (0.95 vs 0.85) needs about 140 people per group, and 0.85 vs 0.75 about 250. Frames of the same person are correlated (the design effect with ten frames per person and an intraclass correlation of 0.5 is about 5.5), so frames cannot be counted as independent samples; the unit must be the person.
+
+\section{Board measurements and planned end-to-end study}\label{sec:boardres}
+Everything in the preceding sections is a float-model simulation on CPU. This section gives the model-level figures measured on the RDK X5 and specifies the end-to-end study that remains to be reported.
+\begin{table}[h]\centering\small
+\caption{Model-only gender accuracy on the board, 200 FairFace images, by measurement path.}\label{tab:boardmodel}
+\begin{tabular}{lccc}\toprule
+Model & \texttt{hrt\_model\_exec} & \texttt{hobot\_dnn} (int8 / uint8 input) & Float\\\midrule
+gender v9 & 95.0 & 87.5 / 74.5 & 96.5\\\bottomrule
+\end{tabular}\end{table}
+Environment: RDK X5, RDK OS 3.4.1 (\texttt{hobot\_dnn} 3.0.8), compile recipe of Appendix~B for gender v9 (commit \texttt{dcc0c07}). With 200 images the 95\% interval is about $\pm$3 points.
+
+\paragraph{Planned end-to-end study.} The pipeline (\path{test_12_longrange_pipeline.py}) records per person-track the tape-measured distance bin, face width in pixels, gender, age and abstentions, and \path{eval_by_distance.py} reports coverage and accuracy per bin. Following the power analysis of Section~\ref{sec:more}, each distance bin needs 140--200 \emph{people} for $\pm5$ points, with person, not frame, as the unit. The study will report coverage (share of person-frames not abstained), accuracy over covered frames, per-sex recall, face-detection rate and the face width actually observed per bin, together with camera model, resolution, field of view and stream bitrate, and will state the measurement path of every figure. Results will be compared against the operating limits of Table~\ref{tab:ops}.
+
+\section{Deployment lessons from the target board}\label{sec:board}
+The simulation is float; the target is an INT8 NPU (RDK X5, Bayes-E). Two measured facts bear on any claim made from it. First, with the vendor compile recipe (plain NCHW ONNX without in-graph normalisation, mean/scale supplied to the compiler, float calibration data in 0--255, default calibration) gender v9 reached \textbf{95.0\%} on 200 FairFace images through the vendor's \texttt{hrt\_model\_exec} tool, against 96.5\% in float; the previous recipe (normalisation inside the graph, uint8 calibration, KL) gave 88.0\%. Second, the \emph{runtime interface} changes the result for the same compiled file: 95.0\% (\texttt{hrt\_model\_exec}), 87.5\% (Python \texttt{hobot\_dnn}, int8-shifted input) and 74.5\% (\texttt{hobot\_dnn}, uint8 input), and repeated calls with the same array object returned constant outputs. Board accuracy claims must therefore state their measurement path, and the numbers here should be read as upper bounds for board behaviour until re-measured.
+
+\section{A compact resolution--accuracy law and calibration}\label{sec:law}
+To make the results usable without rerunning the study, we summarise gender accuracy as a function of face width $p$ with a pooled logistic model, $\mathrm{logit}\,P(\text{correct}) = -0.817 + 0.533\log_2 p$, fitted to all 3 degraded copies of the 533 UTKFace images at 8--72\,px (float model, $n{=}$ 14\,391 decisions; the figure shows the fit against the measured points). Confidence intervals in this section are 95\% cluster-bootstrap intervals that resample \emph{images}, since the copies of one image are not independent. We validated the law by leaving one size out: refitting without 12, 16, 20, 26, 36 or 48\,px and predicting the held-out size gave a mean absolute error of 0.9 points (largest 2.0 at 36\,px), so interior sizes can be interpolated from the curve. Inverting the fit, 80\%, 85\% and 90\% gender accuracy need about 18, 28 and 50\,px. The 90\% figure lies beyond the largest size at which the model is reliable only by extrapolation (the measured accuracy at 48 and 72\,px is 90.2\% and 90.8\%, a plateau set by the model and dataset, not by resolution), so it should be read as ``not reached below about 40--50\,px''. The fit describes this model, dataset and degradation process; the slope and offset will differ for other models and sensors, but the same procedure applies.
+\begin{figure}[h]\centering\includegraphics[width=\textwidth]{figs/f_law.pdf}
+\caption{(a) Gender accuracy versus face width with 95\% cluster-bootstrap intervals and the fitted logistic law (float model, UTKFace, $n{=}533$). (b) Expected calibration error (5 equal-width confidence bins) versus face width.}\label{fig:law}\end{figure}
+\paragraph{Calibration.} The predicted probability is informative but over-confident when faces are small: the expected calibration error \cite{guo2017calibration} rises from 4.3\% at 26--72\,px to 6.6\% at 16\,px, 8.0\% at 12\,px and 10.2\% at 8\,px, and the Brier score from 0.07 at 72\,px to 0.15 at 16\,px and 0.18 at 12\,px. A decision threshold or abstention rule that uses the raw probability therefore needs recalibration at small sizes, which is consistent with the gains from the size-conditioned threshold of Section~\ref{sec:mit}.
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) by UTKFace race label at three sizes (float model, 3 copies per image). Group sizes are small, so differences between groups are indicative only (about $\pm$5--10 points for the smaller groups).}\label{tab:race}
+\begin{tabular}{lrccc}\toprule
+Group (label) & Images & 16\,px & 26\,px & 36\,px\\\midrule
+0 (White) & 303 & 75.9 & 83.7 & 88.8\\
+1 (Black) & 82 & 84.1 & 87.0 & 89.0\\
+2 (Asian) & 66 & 74.2 & 75.3 & 86.9\\
+3 (Indian) & 60 & 87.8 & 92.2 & 92.8\\
+4 (Other) & 22 & 90.9 & 87.9 & 90.9\\\bottomrule
+\end{tabular}\end{table}
+The spread between groups is largest at 16 and 26\,px (about 17 points between the lowest and highest group) and narrows at 36\,px (about 6 points), in line with earlier audits of gender classifiers \cite{buolamwini2018gender}. We do not claim a ranking of groups: the label set is coarse, the groups are unbalanced, and the dataset's labels are annotator-assigned.
+
+\section{Second dataset, certified abstention and size-aware heads}\label{sec:cert}
+These experiments were run on a 4-core CPU workstation with the same float gender v9 model, 2 degraded copies per image, on the 200 FairFace validation images and the 533 UTKFace images. Intervals are 95\% bootstrap intervals over images. FairFace validation images come from the distribution on which v9 was fine-tuned (its training split), so they are a held-out set from the same family, not an independent dataset; UTKFace remains the independent set.
+
+\paragraph{The size curve replicates.} Table~\ref{tab:two} shows the same shape on both sets: accuracy rises from about 67--69\% at 8\,px to 90--93\% at 48--72\,px, with FairFace 2--7 points higher at 20--36\,px, as expected for an in-family set. The 80\% level is reached at about 16\,px on both sets.
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) by face width, float model, 2 degraded copies per image; 95\% intervals over images.}\label{tab:two}
+\resizebox{\textwidth}{!}{\begin{tabular}{lcccccccccc}\toprule
+Face (px) & 8 & 10 & 12 & 16 & 20 & 26 & 36 & 48 & 72 & full\\\midrule
+UTKFace ($n{=}533$) & 69.3 & 72.8 & 73.9 & 80.0 & 82.2 & 84.1 & 87.8 & 90.7 & 91.1 & 93.2\\
+\quad 95\% CI & 66.0--72.6 & 69.2--76.0 & 70.5--76.9 & 76.8--83.0 & 79.4--85.0 & 81.7--86.9 & 85.0--90.3 & 88.4--92.8 & 88.7--93.2 & 91.0--95.1\\
+FairFace val.\ ($n{=}200$) & 66.7 & 73.5 & 76.5 & 81.8 & 84.3 & 90.7 & 91.7 & 92.0 & 93.2 & 96.5\\
+\quad 95\% CI & 61.3--72.0 & 68.5--78.7 & 71.7--81.0 & 76.7--86.3 & 79.5--88.5 & 87.3--94.0 & 88.0--95.0 & 88.2--95.3 & 89.7--96.3 & 94.0--98.5\\\bottomrule
+\end{tabular}}\end{table}
+
+\paragraph{Certified abstention.} A deployment can answer only when the model is confident, but a threshold chosen at one size is wrong at another (Section~\ref{sec:mit}). We ask for a \emph{certificate}: for a target error $\alpha$ among answered faces and a failure probability $\delta$, choose per size the loosest confidence threshold whose one-sided Clopper--Pearson upper bound on the selective error is at most $\alpha$, scanning thresholds from strict to loose and stopping at the first failure (a fixed-sequence test, so no multiplicity correction is needed) \cite{geifman2017selective,angelopoulos2021ltt}. The calibration unit is the \emph{image} (one random degraded copy per image), because copies of one image are not independent. We use $\alpha=0.10$, $\delta=0.10$, and 400 random half/half image splits of UTKFace. Table~\ref{tab:cert} and Fig.~\ref{fig:sel} show the result. A single threshold calibrated at 72\,px gives 17\% error at 16\,px and 27\% at 8\,px, so it misses the target at every size of 36\,px and below. The size-conditioned certificate keeps the held-out error at 5--8\% for 16--72\,px, but it does so by answering fewer faces at small sizes (39\% coverage at 16\,px, 75\% at 26\,px, 95\% at 72\,px), and at 12\,px and below it was certified in at most 10\% of splits, i.e.\ at $\alpha=10\%$ the system should abstain on essentially every face narrower than 16\,px. The mean held-out error (5--8\%) is below the target because the bound is conservative; the share of splits in which the held-out half's observed error exceeds 10\% (10--18\% at 16--72\,px) reflects sampling noise of a held-out half of at most 266 images and is not a violation of the bound on the true risk. At $\alpha=5\%$ a certificate was obtained only at 26\,px and above, and in only 1--6\% of splits at 26--72\,px, because about 266 calibration images cannot certify a 5\% error with 90\% confidence at larger coverage.
+\begin{table}[h]\centering\small
+\caption{Certified abstention at $\alpha=10\%$, $\delta=10\%$ (UTKFace, 400 image-level splits, one copy per image). Cert.: share of splits in which a threshold was certified; cov.: share of faces answered; err: error among answered, on the held-out half; the last column uses one threshold calibrated at 72\,px.}\label{tab:cert}
+\begin{tabular}{rccccc}\toprule
+Face (px) & Cert.\ (\%) & Cov.\ (\%) & Err (\%) & Cov.\ one thr.\ (\%) & Err one thr.\ (\%)\\\midrule
+8 & 1 & 10 & 21.5 & 84 & 27.4\\10 & 4 & 12 & 12.8 & 85 & 23.5\\12 & 10 & 16 & 10.3 & 87 & 22.4\\16 & 65 & 39 & 5.2 & 89 & 17.3\\20 & 38 & 65 & 7.2 & 92 & 15.2\\26 & 65 & 75 & 7.2 & 93 & 13.2\\36 & 92 & 88 & 7.5 & 95 & 10.2\\48 & 65 & 93 & 7.5 & 95 & 7.7\\72 & 77 & 95 & 7.5 & 95 & 7.5\\\bottomrule
+\end{tabular}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=\textwidth]{figs/f_sel.pdf}
+\caption{Certified abstention at $\alpha=10\%$ (UTKFace, image-level splits). (a) Error among answered faces on the held-out half; one threshold calibrated at 72\,px (orange) misses the target at 36\,px and below, while the size-conditioned certificate (green) stays near or below it. At 8--12\,px a threshold was certified in at most 10\% of splits, so those points describe rare cases. (b) Coverage: the price of the certificate is abstention at small sizes.}\label{fig:sel}\end{figure}
+\paragraph{Does the certificate transfer across datasets?} Calibrating on all of UTKFace and testing on the 200 FairFace images (200 random copy draws, $\alpha=10\%$), the answered error stayed below the target at every size where a threshold was certified (4.6--7.7\% at 16--72\,px), with coverage 29\% at 16\,px, 74\% at 26\,px and 81--84\% at 36--72\,px, and almost no coverage at 12\,px and below. With 200 test images the error is known only to about $\pm$3--4 points, and FairFace is in-family for the model, so this is encouraging evidence of transfer, not a demonstration of it.
+
+\paragraph{A size-aware head does not help beyond a shared head.} We trained a logistic head on the model's 1536-d penultimate features using UTKFace images degraded to 8, 16, 36 and 72\,px, and evaluated on sizes it never saw (10, 12, 20, 26, 48\,px) in 5-fold image-level cross-validation, and on FairFace. A shared head (strong regularisation, $C{=}10^{-4}$) improved on the model's own head by 0.7--2.6 points at the unseen UTKFace sizes (10, 12, 20, 26, 48\,px: 73.5, 75.2, 84.7, 86.7, 91.8\% against 72.8, 73.9, 82.2, 84.1, 90.7\%), in line with the 1.7--2.2 points of Section~\ref{sec:more}. A head that also receives the face size (features and features$\times\log_2 p$) gave within 0.5 points of the shared head at every size and no consistent gain on FairFace, where differences between all three heads at unseen sizes were within about $\pm$2.5 points, of mixed sign (intervals $\pm$4--5 points). We therefore see no evidence that conditioning the head on size is worth its extra parameters, and the benefit of any refit appears to be partly dataset-specific.
+
+\section{Scale-aware fine-tuning}\label{sec:scale}
+The previous sections treat the classifier as fixed. The size curves suggest that a large part of the loss at 8--26\,px is a train--test mismatch: the classifier was fine-tuned on sharp crops and is then fed enlarged 10--30\,px faces. This section tests the obvious remedy, training on the degradation that will be seen at deployment, and reports it against the unchanged baseline on a dataset that neither model saw.
+
+\paragraph{Setup.} The starting point is the gender checkpoint \texttt{gender\_v8\_ep8} (EfficientNet-B3, 224$\times$224 input, fine-tuned on FairFace train). It is an earlier checkpoint of the same line as the deployed v9 used in Sections~\ref{sec:cls}--\ref{sec:cert}, so absolute numbers below differ slightly from those tables. We fine-tune all weights for two epochs (1,806 steps, batch 96, AdamW, one-cycle learning rate with peak $10^{-4}$, label smoothing 0.05, mixed precision, two T4 GPUs, 58 minutes). Each training image is, with probability 0.5, degraded exactly as in the simulation study (random scale $\pm$8\%, rotation $\pm5^\circ$, shift $\pm6\%$, area down-sampling to $1.3\,p$ pixels, Gaussian noise $\sigma{=}3$, JPEG quality 85) with the face width $p$ drawn log-uniformly from 8 to 72\,px, and otherwise left sharp; half of all images are flipped. No other change is made to the model or the loss. Evaluation uses the same degradation with one fixed random draw per image and size, identical for both models.
+
+\paragraph{Independent test (UTKFace).} UTKFace was used in neither training run. We evaluate 6,000 randomly chosen images (all ages) at nine sizes. Because both models see the same degraded image, we report the paired difference with a 95\% bootstrap interval over images (1,000 resamples). Table~\ref{tab:scale} and Fig.~\ref{fig:scale}a,b show that the gain is largest where the baseline is weakest: 10.5 points at 8\,px, 8.6 at 10\,px, 4.7 at 12\,px, 3.6 at 16\,px and 1.7 at 26\,px; the interval excludes zero at every degraded size, down to 0.8 points (0.4--1.3) at 48\,px, and full-size accuracy is unchanged (94.45\% for both). The 85\% accuracy level moves from about 16\,px to about 12\,px, and the 80\% level from about 12\,px to about 9\,px (linear interpolation between the measured sizes).
+\begin{table}[h]\centering\small
+\caption{Gender accuracy (\%) on UTKFace ($n{=}6{,}000$) by face width: baseline \texttt{v8\_ep8} against the scale-aware model; paired difference with 95\% bootstrap interval.}\label{tab:scale}
+\resizebox{\textwidth}{!}{\begin{tabular}{lccccccccc}\toprule
+Face (px) & 8 & 10 & 12 & 16 & 20 & 26 & 36 & 48 & full\\\midrule
+Baseline & 66.8 & 74.2 & 80.6 & 85.0 & 88.3 & 90.3 & 91.8 & 92.9 & 94.5\\
+Scale-aware & 77.3 & 82.7 & 85.3 & 88.6 & 90.3 & 92.0 & 92.9 & 93.8 & 94.5\\
+Difference & +10.5 & +8.6 & +4.7 & +3.6 & +2.0 & +1.7 & +1.1 & +0.8 & 0.0\\
+\quad 95\% CI & 9.3--11.5 & 7.6--9.6 & 3.9--5.6 & 2.8--4.3 & 1.4--2.6 & 1.1--2.2 & 0.6--1.6 & 0.4--1.3 & $-$0.4--0.4\\\bottomrule
+\end{tabular}}\end{table}
+\begin{figure}[h]\centering\includegraphics[width=\textwidth]{figs/f_scale.pdf}
+\caption{Scale-aware fine-tuning. (a) Accuracy on UTKFace (independent). (b) Gain over the baseline: UTKFace with paired 95\% intervals, and the FairFace validation subset (3,000 images, no interval shown). (c) Male minus female recall on the FairFace validation subset: the baseline favours females at 8--12\,px and males at 16--26\,px, the fine-tuned model is closer to balance.}\label{fig:scale}\end{figure}
+
+\paragraph{In-family test (FairFace validation).} On 3,000 randomly chosen validation images (same images for both models), the gains are of the same size: 8.9 points at 8\,px, 7.1 at 12\,px, 5.5 at 16\,px, 3.2 at 26\,px and 1.2 at 48\,px (Fig.~\ref{fig:scale}b), and full-size accuracy rises from 93.7\% to 94.3\%. The validation split was not used for training, but the fine-tuning data come from the same family, so UTKFace is the stronger evidence. On the full validation set (10,954 images) the scale-aware model reaches 71.8\%, 79.8\%, 82.9\%, 88.8\% and 92.3\% at 8, 12, 16, 26 and 48\,px (the baseline was not re-run on the full set).
+
+\paragraph{Sex imbalance.} Section~\ref{sec:cls} documents a bias flip: small faces are labelled as one sex far more often than the other. On the FairFace subset the baseline's male-minus-female recall gap is $-26.7$ points at 8\,px, $-8.2$ at 12\,px, $+9.6$ at 16\,px and $+8.7$ at 26\,px; after fine-tuning it is $+9.5$, $-2.0$, $+4.1$ and $+2.3$ points. The imbalance is reduced (by a factor of about 2--4 at 12--26\,px) but not removed at 8\,px, where it changes sign, so a size-conditioned threshold (Section~\ref{sec:mit}) remains useful. We did not compute per-sex or per-race breakdowns on UTKFace for the new model.
+
+\paragraph{What this does and does not show.} The fine-tuned model is better at the sizes where the baseline was weak, on data it never saw, at no full-size cost. It does not show: (i) robustness to degradations other than the one used for training and testing; both use the same synthetic model, so the gain on real footage (motion blur, rolling shutter, a real ISP and video codec) is untested and could be smaller; (ii) that the result holds for the deployed v9 checkpoint or other seeds, since this is a single training run from one checkpoint and the baseline is v8; (iii) anything about INT8 deployment: the weights were not quantised or compiled, so the quantisation cost of Section~\ref{sec:quant} may differ; (iv) behaviour below 8\,px, which was not trained on. The certified-abstention coverage of Section~\ref{sec:cert} was not recomputed for the new model; given the higher accuracy at 12--16\,px it should rise, but this must be re-measured before it is claimed.
+
+\section{Discussion}
+\textbf{What changes the answer.} Resolution at the face (camera, lens, distance) dominates, followed by stream quality, then algorithmic choices. Software changes (crop-then-enlarge, selection rule, gating, abstention, voting) recover the detection stage almost completely down to about 16\,px but cannot create information: demographics degrade smoothly, not abruptly, and the failure is a collapse toward the majority or the mean, not random noise. \textbf{Why enlargement matters.} The comparison of B, C and D separates two effects: more pixels (B, C) help from 20--26\,px, but only enlargement (D) helps below that, indicating a scale prior in the detector. This suggests, but does not prove, that training the face detector with small-face augmentation or at a higher input size could help further. \textbf{Information versus decision.} The AUC analysis shows that much of the apparent loss at 16--26\,px sits in the decision threshold, not in the score; cheap post-processing (threshold, abstention) recovers part of it, whereas nothing recovers information lost below about 12\,px. \textbf{Training on the degradation helps most.} Of everything tried here, two epochs of scale-aware fine-tuning gave the largest classifier-side gain at 8--16\,px (Section~\ref{sec:scale}), larger than any training-free mitigation or head refit; the training-free steps and fine-tuning address different parts of the problem and should be combined. \textbf{What does not matter.} Interpolation among smooth kernels and flip TTA made no measurable difference; effort is better spent on camera, exposure and stream quality. \textbf{Reporting.} Overall accuracy is not enough: a deployment should publish per-sex recall and coverage per distance bin, and present Unknown rather than a confident guess below the gates.
+
+\section{Limitations and threats to validity}\label{sec:limits}
+\begin{itemize}
+\item \textbf{Float, not INT8; simulation, not footage.} No BPU, quantisation, optics, motion blur, rolling shutter or real video compression. Board numbers may be lower (Section~\ref{sec:board}).
+\item \textbf{Synthetic detection scenes.} Smooth backgrounds, frontal faces, no occlusion; an ideal person detector places the ROI (error up to one face width tested); one neighbour of equal size. Real recall will be lower; false positives were probed only with random crops of 14 natural images (Section~\ref{sec:more}). Sizes above 72\,px not run.
+\item \textbf{Optimistic age results.} Age v2 saw UTKFace in training, so full-size error is lower than on unseen data; 53 subjects over 90 are outside the training range and excluded from headline numbers.
+\item \textbf{Voting gains are an upper-bound style estimate} because simulated frames derive from one image (Section~\ref{sec:more}); the head-adaptation and clutter results are single-dataset and use few crops.
+\item \textbf{Subgroup sizes.} Race groups of 22--303 and age groups of 77--155 images give wide intervals; CIs are reported for overall and per-sex rows only. Mitigation thresholds were fitted on the same dataset family and need local recalibration.
+\item \textbf{Geometry.} A single face width (15\,cm) is assumed; real widths vary with age and head pose, shifting every distance by roughly $\pm10$--20\%. Turned or tilted heads are not simulated.
+\item \textbf{INT8 proxy.} The ONNX Runtime quantiser differs from the vendor toolchain; only min--max calibration was completed (percentile calibration did not finish in the available memory). The proxy study has one degradation per image.
+\item \textbf{Ablations} use two (interpolation) or one (quantisation) degraded copy per image; intervals reflect image sampling only, not variation across degradation seeds.
+\item \textbf{Scale-aware training} is a single run from one earlier checkpoint with synthetic degradation identical in training and test; it is not evaluated on real footage, with INT8 weights, or for the age model (Section~\ref{sec:scale}).
+\item \textbf{Engagement} and tracking on moving people are not evaluated here.
+\end{itemize}
+
+\section{Ethical and deployment considerations}
+Inferring gender and age from faces is sensitive. The results show unequal error rates between sexes and between demographic groups that grow with distance. We recommend: aggregate statistics only (no identity, no stored face crops); a clear, local legal basis and notice for the deployment; reporting of per-group error with every metric; abstention when the face is too small instead of forced labels; and treating these outputs as statistical estimates over many observations, never as facts about an individual. Gender here means a binary label used by the dataset annotations, which does not capture gender identity.
+
+\section*{Declarations}\textbf{Data availability.} Experiments use public datasets (UTKFace, FairFace, WIDER FACE); derived results and scripts are in the project repository. \textbf{Declaration of generative AI and AI-assisted technologies in the writing process.} During the preparation of this work the author used Claude (Anthropic) to assist with experiment scripts, analysis code and drafting. The author specified the study, ran or supervised the experiments, checked the reported numbers against the raw outputs, reviewed and edited the content as needed, and takes full responsibility for the content of the publication.
+
+\section{Reproducibility}
+Code, results and scripts are in the project repository (\path{tests/test_12_longrange_pipeline.py}, \path{tests/eval_by_distance.py}, \path{tests/sim/}, raw results in \path{docs/sim_results/}). Every simulation script takes explicit sizes, uses fixed seeds and resumes from saved JSON. The pipeline has a self-test (letterbox decode, ROI mapping, voting, gating, neighbour rejection; the neighbour test fails when the old selection rule is restored). Across three independent detection runs, recall at 16\,px was 86--89\% and at 12\,px 75--81\%, giving a feel for sampling noise at $n{=}100$. The ablation and quantisation scripts are \path{tests/sim/sim4.py}, \path{tests/sim/quant_proxy.py}, \path{tests/sim/rep_second_dataset.py}, \path{tests/sim/selective_risk.py} and \path{tests/sim/size_aware_head.py} (the latter needs the ONNX converted to opset 13, e.g.\ with \texttt{onnx.version\_converter}). The scale-aware fine-tuning and its UTKFace evaluation are \path{tests/sim/scale_aware_finetune.py} and \path{tests/sim/scale_aware_eval_utk.py} (run on Kaggle with two T4 GPUs; results in \path{docs/sim_results/scale_aware_results.json}). Requirements: \texttt{onnxruntime}, \texttt{opencv}, \texttt{ai-edge-litert}, \texttt{scikit-learn}.
+
+\section{Conclusion and future work}
+Up to 8\,m is reachable for person detection, tracking and (with a $\ge$1080p, narrow-lens or 4K camera) usable gender estimation; age for children needs about 32\,px. The most valuable next steps, in order: (1) measure the proposed pipeline on the RDK X5 with real clips at 2/4/6/8\,m and compare with Table~\ref{tab:ops}; (2) compile age v2 with the vendor recipe and re-measure children's error; (3) re-measure the quantisation cost with the vendor toolchain at small face sizes; (4) carry the scale-aware recipe of Section~\ref{sec:scale} to the deployed gender checkpoint and to age, add a small-face-augmented face detector, then recompile and re-measure with the vendor INT8 toolchain and on real footage; (5) validate the engagement definition with the application owner.
+
+\begin{thebibliography}{99}\small
+\bibitem{hu2017tiny} P.~Hu and D.~Ramanan. Finding tiny faces. \emph{Proc.\ CVPR}, 2017, doi:10.1109/CVPR.2017.166.
+\bibitem{yang2016wider} S.~Yang, P.~Luo, C.~C.~Loy and X.~Tang. WIDER FACE: A face detection benchmark. \emph{Proc.\ CVPR}, 2016, pp.~5525--5533.
+\bibitem{akyon2022sahi} F.~C.~Akyon, S.~O.~Altinuc and A.~Temizel. Slicing aided hyper inference and fine-tuning for small object detection. \emph{Proc.\ IEEE ICIP}, 2022; arXiv:2202.06934.
+\bibitem{jocher2023yolo} G.~Jocher, J.~Qiu and A.~Chaurasia. Ultralytics YOLO (version 8.0.0). Software, 2023. \url{https://github.com/ultralytics/ultralytics}.
+\bibitem{tan2019efficientnet} M.~Tan and Q.~V.~Le. EfficientNet: Rethinking model scaling for convolutional neural networks. \emph{Proc.\ ICML, PMLR} 97:6105--6114, 2019.
+\bibitem{karkkainen2021fairface} K.~K\"arkk\"ainen and J.~Joo. FairFace: Face attribute dataset for balanced race, gender, and age for bias measurement and mitigation. \emph{Proc.\ IEEE WACV}, 2021, pp.~1547--1557.
+\bibitem{zhang2017utk} Z.~Zhang, Y.~Song and H.~Qi. Age progression/regression by conditional adversarial autoencoder. \emph{Proc.\ CVPR}, 2017, doi:10.1109/CVPR.2017.463 (UTKFace).
+\bibitem{rothe2018dex} R.~Rothe, R.~Timofte and L.~Van~Gool. Deep expectation of real and apparent age from a single image without facial landmarks. \emph{Int.\ J.\ Comput.\ Vis.}, vol.~126, 2018 (IMDB-WIKI).
+\bibitem{buolamwini2018gender} J.~Buolamwini and T.~Gebru. Gender shades: Intersectional accuracy disparities in commercial gender classification. \emph{Proc.\ FAT*, PMLR} 81:77--91, 2018.
+\bibitem{jacob2018quant} B.~Jacob, S.~Kligys, B.~Chen, M.~Zhu, M.~Tang, A.~Howard, H.~Adam and D.~Kalenichenko. Quantization and training of neural networks for efficient integer-arithmetic-only inference. \emph{Proc.\ CVPR}, 2018, pp.~2704--2713.
+\bibitem{nagel2021white} M.~Nagel, M.~Fournarakis, R.~A.~Amjad, Y.~Bondarenko, M.~van~Baalen and T.~Blankevoort. A white paper on neural network quantization. arXiv:2106.08295, 2021.
+\bibitem{guo2017calibration} C.~Guo, G.~Pleiss, Y.~Sun and K.~Q.~Weinberger. On calibration of modern neural networks. \emph{Proc.\ ICML, PMLR} 70:1321--1330, 2017.
+\bibitem{geifman2017selective} Y.~Geifman and R.~El-Yaniv. Selective classification for deep neural networks. \emph{Advances in Neural Information Processing Systems (NIPS)}, vol.~30, 2017.
+\bibitem{angelopoulos2021ltt} A.~N.~Angelopoulos, S.~Bates, E.~J.~Cand\`es, M.~I.~Jordan and L.~Lei. Learn then test: Calibrating predictive algorithms to achieve risk control. arXiv:2110.01052, 2021.
+\bibitem{zhang2022bytetrack} Y.~Zhang, P.~Sun, Y.~Jiang, D.~Yu, F.~Weng, Z.~Yuan, P.~Luo, W.~Liu and X.~Wang. ByteTrack: Multi-object tracking by associating every detection box. \emph{Proc.\ ECCV}, LNCS vol.~13682, 2022.
+\end{thebibliography}
+
+
+\appendix
+\section{Implementation parameters}
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}p{0.42\textwidth}p{0.5\textwidth}@{}}\toprule
+Parameter & Value\\\midrule
+Person detector input / confidence & 640$\times$640 letterbox / 0.25\\
+Head ROI & top 38\% of person box, side $1.35\max(b_w,0.38b_h)$, bicubic to 640\\
+Face detector confidence / NMS IoU & 0.30 / 0.5\\
+Gender gate / age gate & 20\,px / 32\,px face width\\
+Crop margin & 15\% each side\\
+Vote window / min.\ observations / min.\ weight & 30 / 3 / 0.5\\
+Weight & $\min(1,p/40)^2\cdot c$\\
+Face-level jobs per frame & 3, least evidence first\\
+Gender decision margin ($|p-0.5|$) & 0.10\\
+Engagement thresholds & 1\,s facing (NOTICING), 3\,s and slow (ENGAGED)\\\bottomrule
+\end{tabular}\caption{Default settings of the reference implementation.}\end{table}
+\section{Compile recipe (RDK X5, vendor toolchain)}
+Docker image \texttt{openexplorer/ai\_toolchain\_ubuntu\_20\_x5\_cpu:v1.2.8}; plain NCHW ONNX with no normalisation in the graph; \texttt{norm\_type: data\_mean\_and\_scale}, mean 123.675/116.28/103.53, scale 0.01712475/0.017507/0.01742919; calibration data float32 NCHW in 0--255 (100 images); \texttt{calibration\_type: default}; runtime input RGB NHWC uint8; \texttt{compile\_mode: latency}, \texttt{optimize\_level: O3}. The same recipe is prepared for age v2 and has not yet been run.
+\end{document}

@@ -1,0 +1,38 @@
+{
+ "12": {
+  "found": 0.82,
+  "conf_x_width": 0.8,
+  "max_conf": 0.77,
+  "center_penalty": 0.82
+ },
+ "16": {
+  "found": 0.89,
+  "conf_x_width": 0.85,
+  "max_conf": 0.79,
+  "center_penalty": 0.89
+ },
+ "20": {
+  "found": 0.92,
+  "conf_x_width": 0.89,
+  "max_conf": 0.82,
+  "center_penalty": 0.92
+ },
+ "26": {
+  "found": 0.94,
+  "conf_x_width": 0.9,
+  "max_conf": 0.8,
+  "center_penalty": 0.94
+ },
+ "36": {
+  "found": 0.91,
+  "conf_x_width": 0.9,
+  "max_conf": 0.76,
+  "center_penalty": 0.91
+ },
+ "48": {
+  "found": 0.95,
+  "conf_x_width": 0.92,
+  "max_conf": 0.84,
+  "center_penalty": 0.95
+ }
+}
